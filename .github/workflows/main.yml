@@ -1,0 +1,942 @@
+name: windows-desktop-turbo-v2
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: 'Session lifetime in minutes (0 = until 5h40m cap)'
+        required: false
+        default: '0'
+      vnc_port:
+        description: 'VNC RFB port (loopback only, consumed by websockify)'
+        required: false
+        default: '5900'
+      web_port:
+        description: 'websockify + noVNC HTTP/WebSocket port (tunnel origin)'
+        required: false
+        default: '6080'
+      vnc_quality:
+        description: 'noVNC image quality (0-9, lower = faster)'
+        required: false
+        default: '5'
+      vnc_compression:
+        description: 'noVNC compression level (0-9, lower = less CPU lag)'
+        required: false
+        default: '2'
+
+concurrency:
+  group: desktop-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+    working-directory: 'C:\'
+
+env:
+  WORK_DIR: 'D:\Work'
+  NOVNC_DIR: 'D:\novnc'
+  TEMP_DIR: 'D:\Temp'
+  DL_DIR: 'D:\Downloads'
+  LOG_DIR: 'D:\Logs'
+  CF_EXE: 'C:\ProgramData\cloudflared\cloudflared.exe'
+  TIGHTVNC_ROOT: 'C:\Program Files\TightVNC'
+  PY_DEFAULT: 'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe'
+  AUDIO_PORT: '8081'
+  KEEP_ALIVE: ${{ github.event.inputs.run_minutes || '0' }}
+  VNC_PORT: ${{ github.event.inputs.vnc_port || '5900' }}
+  WEB_PORT: ${{ github.event.inputs.web_port || '6080' }}
+  VNC_QUALITY: ${{ github.event.inputs.vnc_quality || '5' }}
+  VNC_COMPRESSION: ${{ github.event.inputs.vnc_compression || '2' }}
+
+jobs:
+  desktop:
+    name: Turbo v2 Windows Server 2025 (D-NVMe + 32GB Pagefile + Audio + VNC)
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Unleash D:\ NVMe Drive (Temp + Downloads + 32GB Pagefile + Desktop Links)
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue';
+          foreach ($dir in @($env:WORK_DIR, $env:NOVNC_DIR, $env:TEMP_DIR, $env:DL_DIR, $env:LOG_DIR, 'D:\Cache\Chrome')) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null;
+          };
+
+          # Redirect TEMP and TMP to the 220GB fast NVMe D:\ drive
+          if (Test-Path -LiteralPath 'D:\') {
+            [Environment]::SetEnvironmentVariable('TEMP', $env:TEMP_DIR, 'Machine');
+            [Environment]::SetEnvironmentVariable('TMP',  $env:TEMP_DIR, 'Machine');
+            [Environment]::SetEnvironmentVariable('TEMP', $env:TEMP_DIR, 'User');
+            [Environment]::SetEnvironmentVariable('TMP',  $env:TEMP_DIR, 'User');
+            $env:TEMP = $env:TEMP_DIR;
+            $env:TMP  = $env:TEMP_DIR;
+
+            # Try to configure a 32GB-48GB pagefile on D:\ (note: full activation usually needs reboot)
+            try {
+              $cs = Get-CimInstance Win32_ComputerSystem;
+              if ($cs.AutomaticManagedPagefile) {
+                $cs | Set-CimInstance -Property @{ AutomaticManagedPagefile = $false } | Out-Null;
+              };
+              Get-CimInstance Win32_PageFileSetting -Filter "Name='D:\\pagefile.sys'" | Remove-CimInstance -ErrorAction SilentlyContinue;
+              New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = 'D:\pagefile.sys'; InitialSize = 32768; MaximumSize = 49152 } -ErrorAction SilentlyContinue | Out-Null;
+              Write-Host 'PAGEFILE_CONFIGURED=D:\pagefile.sys (32GB-48GB)';
+            } catch {
+              Write-Host ('PAGEFILE_SKIPPED=' + $_.Exception.Message);
+            };
+
+            # Create a Desktop shortcut to D:\ for easy access (CapCut cache / projects / downloads)
+            try {
+              $wsh = New-Object -ComObject WScript.Shell;
+              $lnk = $wsh.CreateShortcut("$env:USERPROFILE\Desktop\FAST_NVME_D.lnk");
+              $lnk.TargetPath = 'D:\';
+              $lnk.Save();
+            } catch {};
+          };
+
+          $c = Get-PSDrive C;
+          $d = Get-PSDrive D -ErrorAction SilentlyContinue;
+          $dFree = if ($d) { [math]::Round($d.Free / 1GB, 2) } else { 0 };
+          Write-Host ("DRIVES => C: Free {0:N2} GB | D: Free {1:N2} GB" -f ($c.Free / 1GB), $dFree);
+
+      - name: Fast Minimal Debloat of C:\ (rmdir Turbo + Stop Failing Docker & Bloat Services)
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue';
+
+          function Get-Resources {
+            $os = Get-CimInstance Win32_OperatingSystem;
+            $c  = Get-PSDrive C;
+            "RAM Free: {0:N2} / {1:N2} GB | Commit Free: {2:N2} / {3:N2} GB | C: Free: {4:N2} GB" -f `
+              ($os.FreePhysicalMemory / 1MB), ($os.TotalVisibleMemorySize / 1MB), `
+              ($os.FreeVirtualMemory / 1MB), ($os.TotalVirtualMemorySize / 1MB), `
+              ($c.Free / 1GB);
+          };
+
+          function Fast-Delete {
+            param([string]$TargetPath);
+            if (Test-Path -LiteralPath $TargetPath) {
+              cmd.exe /c "rmdir /s /q `"$TargetPath`"" >$null 2>&1;
+            };
+          };
+
+          Write-Host ("BEFORE => " + (Get-Resources));
+
+          # Clean previous tasks & processes
+          foreach ($t in @('VncGuard', 'TunnelWeb', 'TunnelVNC', 'AudioServer', 'TunnelAudio')) {
+            Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue;
+          };
+          Get-Process -Name cloudflared, tvnserver, winvnc4, ffmpeg, msedge, MicrosoftEdgeUpdate -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;
+
+          # Stop & disable non-essential & crashing services (including Docker confirmed failing in Event Viewer)
+          $servicesToStop = @(
+            'SQLWriter', 'MSSQLSERVER', 'SQLSERVERAGENT', 'MySQL84', 'postgresql-x64-17',
+            'MongoDB', 'CosmosDBEmulator', 'docker', 'com.docker.service', 'vmms',
+            'MSMQ', 'Spooler', 'W3SVC', 'WAS', 'DiagTrack', 'dmwappushservice', 'WSearch',
+            'MozillaMaintenance', 'edgeupdate', 'edgeupdatem'
+          );
+          foreach ($svc in $servicesToStop) {
+            if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+              Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue;
+              Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue;
+            };
+          };
+
+          # Remove unnecessary startup entries
+          foreach ($rk in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')) {
+            foreach ($entry in @('Service Fabric Local Cluster Manager', 'AzureArcSetup')) {
+              Remove-ItemProperty -Path $rk -Name $entry -Force -ErrorAction SilentlyContinue;
+            };
+          };
+
+          wsl --shutdown 2>$null;
+
+          # Audit-exact bloat paths from Standard_D4ads_v7 report (~92+ GB in Program Files + root tools)
+          $bloatPaths = @(
+            'C:\Android', 'C:\azureCli', 'C:\azureDevOpsCli', 'C:\cobertura-2.1.1',
+            'C:\ghcup', 'C:\inetpub', 'C:\Julia', 'C:\mingw32', 'C:\mingw64',
+            'C:\Miniconda', 'C:\msys64', 'C:\npm', 'C:\PostgreSQL', 'C:\rtools45',
+            'C:\selenium', 'C:\SeleniumWebDrivers', 'C:\shells', 'C:\Strawberry',
+            'C:\Tools', 'C:\vcpkg',
+
+            'C:\Program Files\Android', 'C:\Program Files\Application Verifier',
+            'C:\Program Files\Azure Cosmos DB Emulator', 'C:\Program Files\CMake',
+            'C:\Program Files\docker', 'C:\Program Files\dotnet',
+            'C:\Program Files\Git', 'C:\Program Files\GitHub CLI',
+            'C:\Program Files\IIS', 'C:\Program Files\IIS Express',
+            'C:\Program Files\LLVM', 'C:\Program Files\Microsoft SDKs',
+            'C:\Program Files\Microsoft Service Fabric', 'C:\Program Files\Microsoft SQL Server',
+            'C:\Program Files\Microsoft Visual Studio', 'C:\Program Files\Microsoft Visual Studio 14.0',
+            'C:\Program Files\MongoDB', 'C:\Program Files\mongosh',
+            'C:\Program Files\Mozilla Firefox', 'C:\Program Files\MSBuild',
+            'C:\Program Files\MySQL', 'C:\Program Files\nodejs',
+            'C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64',
+            'C:\Program Files\PostgreSQL', 'C:\Program Files\R',
+            'C:\Program Files\Windows Application Driver', 'C:\Program Files\WSL',
+            'C:\Program Files\Amazon', 'C:\Program Files\7-Zip',
+
+            'C:\Program Files (x86)\Android', 'C:\Program Files (x86)\Application Verifier',
+            'C:\Program Files (x86)\dotnet', 'C:\Program Files (x86)\HTML Help Workshop',
+            'C:\Program Files (x86)\IIS', 'C:\Program Files (x86)\IIS Express',
+            'C:\Program Files (x86)\Inno Setup 6', 'C:\Program Files (x86)\Microsoft Analysis Services',
+            'C:\Program Files (x86)\Microsoft SDKs', 'C:\Program Files (x86)\Microsoft SQL Server',
+            'C:\Program Files (x86)\Microsoft\Edge',
+            'C:\Program Files (x86)\Microsoft\EdgeCore',
+            'C:\Program Files (x86)\Microsoft\EdgeUpdate',
+            'C:\ProgramData\Microsoft\EdgeUpdate',
+            'C:\Program Files (x86)\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio 14.0',
+            'C:\Program Files (x86)\Microsoft Web Tools', 'C:\Program Files (x86)\Microsoft.NET',
+            'C:\Program Files (x86)\Mozilla Maintenance Service', 'C:\Program Files (x86)\MSBuild',
+            'C:\Program Files (x86)\Nuget', 'C:\Program Files (x86)\pipx',
+            'C:\Program Files (x86)\pipx_bin', 'C:\Program Files (x86)\sbt',
+            'C:\Program Files (x86)\Visual Studio', 'C:\Program Files (x86)\Windows Application Driver',
+            'C:\Program Files (x86)\Windows Kits', 'C:\Program Files (x86)\WiX Toolset v3.14',
+            'C:\Program Files (x86)\Workflow Manager Tools',
+
+            'C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk',
+            'C:\hostedtoolcache\windows\Ruby', 'C:\hostedtoolcache\windows\stack',
+            'C:\hostedtoolcache\windows\PyPy', 'C:\hostedtoolcache\windows\node',
+            'C:\hostedtoolcache\windows\Go', 'C:\hostedtoolcache\windows\CodeQL',
+            'C:\hostedtoolcache\windows\boost',
+
+            'C:\ProgramData\ChocolateyHttpCache', 'C:\ProgramData\docker',
+            'C:\ProgramData\kind', 'C:\ProgramData\m2',
+            'C:\ProgramData\Microsoft DevDiv', 'C:\ProgramData\Microsoft Service Fabric',
+            'C:\ProgramData\Miniconda3', 'C:\ProgramData\Windows App Certification Kit',
+            'C:\Users\runneradmin\.cargo', 'C:\Users\runneradmin\.dotnet'
+          );
+
+          Get-ChildItem 'C:\Program Files' -Directory -Filter 'ImageMagick*' -ErrorAction SilentlyContinue | ForEach-Object { $bloatPaths += $_.FullName; };
+          Get-ChildItem 'C:\ProgramData' -Directory -Filter 'Mozilla-*' -ErrorAction SilentlyContinue | ForEach-Object { $bloatPaths += $_.FullName; };
+
+          foreach ($path in $bloatPaths) {
+            Fast-Delete $path;
+          };
+
+          # Keep ONLY Python 3.12.10
+          $pyCache = 'C:\hostedtoolcache\windows\Python';
+          if (Test-Path -LiteralPath $pyCache) {
+            Get-ChildItem -LiteralPath $pyCache -Directory | Where-Object { $_.Name -ne '3.12.10' } | ForEach-Object { Fast-Delete $_.FullName; };
+          };
+
+          # Clean orphaned Start Menu shortcuts
+          $smRoot = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs';
+          $removeSM = 'Microsoft Edge|Firefox|7-Zip|Visual Studio|Blend|Git|CMake|Node\.js|Anaconda|Miniconda|Python 3\.(11|13|14|15)|R 4\.|Rtools|Strawberry|LLVM|OpenSSL|Inno Setup|WiX|Windows Kits|MySQL|PostgreSQL|Azure|WSL|Windows Admin Center|Web Platform Installer|ImageMagick|Service Fabric';
+          Get-ChildItem -LiteralPath $smRoot -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $removeSM } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; };
+
+          foreach ($lnk in @("$env:PUBLIC\Desktop\Microsoft Edge.lnk", "$env:USERPROFILE\Desktop\Microsoft Edge.lnk")) {
+            if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; };
+          };
+
+          # Clean Uninstall Registry (HKLM + HKCU)
+          $keepRegex = 'Google Chrome|Microsoft Edge WebView2|Microsoft Visual C\+\+|Universal CRT Redistributable|PowerShell 7|TightVNC|Python 3\.12\.10|VB-Audio|VBCABLE|AutoHotkey|Internet Download Manager|OpenCode';
+          foreach ($rp in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+            Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and ($_.DisplayName -notmatch $keepRegex) } | ForEach-Object { Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue; };
+          };
+
+          Write-Host ("AFTER  => " + (Get-Resources));
+
+      - name: Auto-Setup Stages 0-5 (Telemetry Privacy + Fresh Browsers + IP Timezone + Chrome Efficiency)
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue';
+          $sum = [System.Collections.Generic.List[string]]::new();
+
+          # Stage 0 & 1: Baseline Snapshot & Capture Classification (Read-Only)
+          $procCount = @(Get-Process).Count;
+          $portCount = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue).Count;
+          $av = (Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusEnabled;
+          Write-Host "STAGE0 => Processes=$procCount | ListeningPorts=$portCount | DefenderEnabled=$av";
+
+          # Stage 2: Minimize Microsoft Telemetry & Privacy Policies (Keep Security/Updates/Remote Access)
+          $telemetrySvcs = @('DiagTrack', 'dmwappushservice', 'WerSvc', 'MapsBroker', 'lfsvc', 'DusmSvc');
+          $disabledSvcs = @();
+          foreach ($s in $telemetrySvcs) {
+            if (Get-Service -Name $s -ErrorAction SilentlyContinue) {
+              Stop-Service -Name $s -Force -ErrorAction SilentlyContinue;
+              Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue;
+              $disabledSvcs += $s;
+            };
+          };
+
+          $taskPaths = @(
+            '\Microsoft\Windows\Application Experience\',
+            '\Microsoft\Windows\Customer Experience Improvement Program\',
+            '\Microsoft\Windows\Feedback\Siuf\',
+            '\Microsoft\Windows\Windows Error Reporting\'
+          );
+          $disabledTasks = 0;
+          foreach ($tp in $taskPaths) {
+            Get-ScheduledTask -TaskPath $tp -ErrorAction SilentlyContinue | ForEach-Object {
+              Disable-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -ErrorAction SilentlyContinue | Out-Null;
+              $disabledTasks++;
+            };
+          };
+
+          # Privacy Registry Policies (lowest telemetry/tracking)
+          $privPolicies = @(
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'AllowTelemetry'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'; Name = 'Disabled'; Type = 'DWord'; Value = 1 },
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsConsumerFeatures'; Type = 'DWord'; Value = 1 },
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableActivityFeed'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'PublishUserActivities'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'UploadUserActivities'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Privacy'; Name = 'TailoredExperiencesWithDiagnosticDataEnabled'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo'; Name = 'Enabled'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'RotatingLockScreenEnabled'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338387Enabled'; Type = 'DWord'; Value = 0 }
+          );
+          foreach ($p in $privPolicies) {
+            New-Item -Path $p.Path -Force -ErrorAction SilentlyContinue | Out-Null;
+            New-ItemProperty -Path $p.Path -Name $p.Name -PropertyType $p.Type -Value $p.Value -Force -ErrorAction SilentlyContinue | Out-Null;
+          };
+          Write-Host "STAGE2 => DisabledSvcs=$($disabledSvcs.Count) | DisabledTasks=$disabledTasks";
+
+          # Stage 3: Clean Temp/Update Cache/DNS + Reset All Browsers to Fresh First-Run State
+          ipconfig /flushdns | Out-Null;
+          Remove-Item -Path 'C:\Windows\SoftwareDistribution\Download\*' -Recurse -Force -ErrorAction SilentlyContinue;
+
+          $browserDataPaths = @(
+            "$env:LOCALAPPDATA\Google\Chrome\User Data",
+            "$env:LOCALAPPDATA\Microsoft\Edge\User Data",
+            "$env:APPDATA\Mozilla\Firefox\Profiles",
+            "$env:LOCALAPPDATA\Mozilla\Firefox\Profiles"
+          );
+          $resetCount = 0;
+          foreach ($bp in $browserDataPaths) {
+            if (Test-Path -LiteralPath $bp) {
+              cmd.exe /c "rmdir /s /q `"$bp`"" >$null 2>&1;
+              $resetCount++;
+            };
+          };
+          foreach ($brk in @('HKCU:\Software\Google\Chrome', 'HKCU:\Software\Microsoft\Edge', 'HKCU:\Software\Mozilla')) {
+            if (Test-Path -LiteralPath $brk) {
+              Remove-Item -LiteralPath $brk -Recurse -Force -ErrorAction SilentlyContinue;
+            };
+          };
+          Write-Host "STAGE3 => BrowserUserDataReset=$resetCount | DNSFlushed=True";
+
+          # Stage 4: Match Timezone & Clock to Runner Public IP Geolocation
+          $ianaTz = 'UTC';
+          $pubLoc = 'Unknown';
+          $winTz  = 'UTC';
+          try {
+            $geo = Invoke-RestMethod -Uri 'http://ip-api.com/json/?fields=status,country,city,timezone,query' -TimeoutSec 8;
+            if ($geo.status -eq 'success' -and $geo.timezone) {
+              $ianaTz = $geo.timezone;
+              $pubLoc = "$($geo.city), $($geo.country) ($($geo.query))";
+            };
+          } catch {};
+
+          $tzMap = @{
+            'UTC'                  = 'UTC';
+            'America/New_York'     = 'Eastern Standard Time';
+            'America/Chicago'      = 'Central Standard Time';
+            'America/Denver'       = 'Mountain Standard Time';
+            'America/Los_Angeles'  = 'Pacific Standard Time';
+            'America/Phoenix'      = 'US Mountain Standard Time';
+            'America/Toronto'      = 'Eastern Standard Time';
+            'Europe/London'        = 'GMT Standard Time';
+            'Europe/Dublin'        = 'GMT Standard Time';
+            'Europe/Paris'         = 'Romance Standard Time';
+            'Europe/Berlin'        = 'W. Europe Standard Time';
+            'Europe/Amsterdam'     = 'W. Europe Standard Time';
+            'Europe/Zurich'        = 'W. Europe Standard Time';
+            'Europe/Madrid'        = 'Romance Standard Time';
+            'Europe/Rome'          = 'W. Europe Standard Time';
+            'Africa/Casablanca'    = 'Morocco Standard Time';
+            'Africa/Cairo'         = 'Egypt Standard Time';
+            'Asia/Dubai'           = 'Arabian Standard Time';
+            'Asia/Riyadh'          = 'Arab Standard Time';
+            'Asia/Singapore'       = 'Singapore Standard Time';
+            'Asia/Tokyo'           = 'Tokyo Standard Time';
+            'Asia/Seoul'           = 'Korea Standard Time';
+            'Asia/Kolkata'         = 'India Standard Time';
+            'Australia/Sydney'     = 'AUS Eastern Standard Time';
+          };
+          if ($tzMap.ContainsKey($ianaTz)) { $winTz = $tzMap[$ianaTz]; };
+
+          tzutil /s "$winTz" 2>$null;
+          Set-Service -Name W32Time -StartupType Automatic -ErrorAction SilentlyContinue;
+          Start-Service -Name W32Time -ErrorAction SilentlyContinue;
+          w32tm /resync /force >$null 2>&1;
+          $localNow = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss');
+          Write-Host "STAGE4 => IP_LOC=$pubLoc | IANA=$ianaTz | WIN_TZ=$winTz | LOCAL=$localNow";
+
+          # Stage 5: Chrome Lightweight Efficiency Policies (Keep Security & Updates)
+          $chromePol = 'HKLM:\SOFTWARE\Policies\Google\Chrome';
+          New-Item -Path $chromePol -Force -ErrorAction SilentlyContinue | Out-Null;
+          New-ItemProperty -Path $chromePol -Name 'BackgroundModeEnabled' -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null;
+          New-ItemProperty -Path $chromePol -Name 'MetricsReportingEnabled' -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null;
+          New-ItemProperty -Path $chromePol -Name 'HighEfficiencyModeEnabled' -PropertyType DWord -Value 1 -Force -ErrorAction SilentlyContinue | Out-Null;
+          $chromeExe = 'C:\Program Files\Google\Chrome\Application\chrome.exe';
+          $chromeOk = Test-Path -LiteralPath $chromeExe;
+          Write-Host "STAGE5 => ChromeFullPathExists=$chromeOk | EfficiencyPoliciesApplied=True";
+
+          # Save Stage 0-5 data for final Stage 7 summary table
+          "STAGE2_STATUS=Disabled $($disabledSvcs.Count) telemetry svcs & $disabledTasks tasks + Privacy policies" >> $env:GITHUB_ENV;
+          "STAGE3_STATUS=Fresh zero-data browsers (reset $resetCount profile roots) + DNS flushed" >> $env:GITHUB_ENV;
+          "STAGE4_STATUS=$winTz ($ianaTz) | $pubLoc" >> $env:GITHUB_ENV;
+
+      - name: Tune Windows UI & Display for Hyper-V Zero-GPU (720p + Zero FX)
+        run: |
+          $ErrorActionPreference = 'Continue';
+          powercfg /change standby-timeout-ac 0;
+          powercfg /change monitor-timeout-ac 0;
+          powercfg /change hibernate-timeout-ac 0;
+          powercfg /change disk-timeout-ac 0;
+          reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization' /v NoLockScreen /t REG_DWORD /d 1 /f | Out-Null;
+
+          reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' /v EnableTransparency /t REG_DWORD /d 0 /f | Out-Null;
+          reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' /v VisualFXSetting /t REG_DWORD /d 2 /f | Out-Null;
+          reg add 'HKCU\Control Panel\Desktop\WindowMetrics' /v MinAnimate /t REG_SZ /d 0 /f | Out-Null;
+          reg add 'HKCU\Control Panel\Desktop' /v DragFullWindows /t REG_SZ /d 0 /f | Out-Null;
+          reg add 'HKCU\Control Panel\Desktop' /v Wallpaper /t REG_SZ /d '' /f | Out-Null;
+          reg add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '0 0 0' /f | Out-Null;
+
+          try {
+            Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class Disp {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+              public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels;
+              public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+              public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+            }
+            [DllImport("user32.dll")] public static extern int EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+            [DllImport("user32.dll")] public static extern int ChangeDisplaySettings(ref DEVMODE lpDevMode, int dwFlags);
+            public static int SetRes(int w, int h) {
+              DEVMODE dm = new DEVMODE();
+              dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+              if (EnumDisplaySettings(null, -1, ref dm) == 0) return -1;
+              dm.dmPelsWidth = w;
+              dm.dmPelsHeight = h;
+              dm.dmFields = 0x80000 | 0x100000;
+              return ChangeDisplaySettings(ref dm, 0);
+            }
+          }
+          "@;
+            Write-Host ("DISPLAY_720P_RESULT=" + [Disp]::SetRes(1280, 720));
+          } catch {
+            Write-Host ("DISPLAY_720P_SKIPPED=" + $_.Exception.Message);
+          };
+
+          Start-Process -FilePath 'C:\Windows\explorer.exe' -ArgumentList '/n,D:\' -ErrorAction SilentlyContinue;
+
+      - name: Install Virtual Audio Device (VB-CABLE) & ffmpeg
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $choco = 'C:\ProgramData\chocolatey\bin\choco.exe';
+          if (Test-Path -LiteralPath $choco) {
+            & $choco install vb-cable -y --no-progress --limit-output;
+            if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+              & $choco install ffmpeg -y --no-progress --limit-output;
+            };
+          };
+          Restart-Service -Name 'Audiosrv' -Force -ErrorAction SilentlyContinue;
+
+          $ffmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source;
+          if (-not $ffmpeg -and (Test-Path -LiteralPath 'C:\ProgramData\chocolatey\bin\ffmpeg.exe')) {
+            $ffmpeg = 'C:\ProgramData\chocolatey\bin\ffmpeg.exe';
+          };
+          if (-not $ffmpeg) { throw 'ffmpeg not found'; };
+          "FFMPEG_EXE=$ffmpeg" >> $env:GITHUB_ENV;
+          Write-Host "FFMPEG_EXE=$ffmpeg";
+
+      - name: Resolve Python 3.12 and install TightVNC
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $py = @($env:PY_DEFAULT, 'C:\Program Files\Python312\python.exe') | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1;
+          if (-not $py) {
+            $dir = 'C:\hostedtoolcache\windows\Python\3.12.10\x64';
+            $zip = Join-Path $env:TEMP_DIR 'python312.zip';
+            Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip' -OutFile $zip -UseBasicParsing;
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force;
+            Remove-Item -LiteralPath $zip -Force;
+            $py = Join-Path $dir 'python.exe';
+          };
+          "PY_EXE=$py" >> $env:GITHUB_ENV;
+          & $py -V;
+
+          $server = Join-Path $env:TIGHTVNC_ROOT 'tvnserver.exe';
+          if (-not (Test-Path -LiteralPath $server)) {
+            $choco = 'C:\ProgramData\chocolatey\bin\choco.exe';
+            & $choco install tightvnc -y --no-progress --limit-output --ignore-checksums;
+          };
+          if (-not (Test-Path -LiteralPath $server)) { throw 'TightVNC installation failed'; };
+          "VNC_SERVER_EXE=$server" >> $env:GITHUB_ENV;
+
+      - name: Install noVNC (to D:\novnc) and websockify
+        run: |
+          $ErrorActionPreference = 'Stop';
+          $py = if ($env:PY_EXE) { $env:PY_EXE } else { $env:PY_DEFAULT };
+          New-Item -ItemType Directory -Force -Path $env:NOVNC_DIR | Out-Null;
+          $zip = Join-Path $env:TEMP_DIR 'novnc.zip';
+          Invoke-WebRequest 'https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip' -OutFile $zip -UseBasicParsing;
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:TEMP_DIR -Force;
+          Remove-Item -LiteralPath $zip -Force;
+          $src = Get-ChildItem -Path $env:TEMP_DIR -Directory -Filter 'novnc-*' | Select-Object -First 1;
+          Copy-Item -Path (Join-Path $src.FullName '*') -Destination $env:NOVNC_DIR -Recurse -Force;
+          Copy-Item -Path (Join-Path $env:NOVNC_DIR 'vnc.html') -Destination (Join-Path $env:NOVNC_DIR 'index.html') -Force;
+          Remove-Item -LiteralPath $src.FullName -Recurse -Force;
+          & $py -m pip install --no-cache-dir --quiet --disable-pip-version-check websockify;
+
+      - name: Configure and start Turbo-Tuned TightVNC
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $port = [int]$env:VNC_PORT;
+          foreach ($tight in @('HKLM:\SOFTWARE\TightVNC\Server', 'HKCU:\SOFTWARE\TightVNC\Server')) {
+            New-Item -Path $tight -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'RfbPort' -PropertyType DWord -Value $port -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'AllowLoopback' -PropertyType DWord -Value 1 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'UseVncAuthentication' -PropertyType DWord -Value 0 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'AcceptRfbConnections' -PropertyType DWord -Value 1 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'LoopbackOnly' -PropertyType DWord -Value 1 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'UseMirrorDriver' -PropertyType DWord -Value 0 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'RemoveWallpaper' -PropertyType DWord -Value 1 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'GrabTransparentWindows' -PropertyType DWord -Value 0 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'PollingInterval' -PropertyType DWord -Value 50 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'BlankScreen' -PropertyType DWord -Value 0 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'LocalInputPriority' -PropertyType DWord -Value 0 -Force | Out-Null;
+            New-ItemProperty -Path $tight -Name 'RunControlInterface' -PropertyType DWord -Value 0 -Force | Out-Null;
+          };
+          $server = if ($env:VNC_SERVER_EXE) { $env:VNC_SERVER_EXE } else { Join-Path $env:TIGHTVNC_ROOT 'tvnserver.exe' };
+          Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue;
+          Get-Process -Name tvnserver -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;
+          Start-Sleep -Seconds 2;
+          Start-Process -FilePath $server -ArgumentList '-run' -WorkingDirectory (Split-Path -Parent $server) -WindowStyle Hidden;
+          $up = $false;
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 2;
+            if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { $up = $true; break; };
+          };
+          Write-Host ('VNC_LISTENING=' + $up);
+
+      - name: Download cloudflared
+        run: |
+          $ErrorActionPreference = 'Stop';
+          New-Item -ItemType Directory -Force -Path (Split-Path $env:CF_EXE) | Out-Null;
+          Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $env:CF_EXE -UseBasicParsing;
+          & $env:CF_EXE --version;
+
+      - name: Write guard loop, live audio server, and HTTP/2 tunnels (on D:\)
+        run: |
+          $ErrorActionPreference = 'Stop';
+          $py = if ($env:PY_EXE) { $env:PY_EXE } else { $env:PY_DEFAULT };
+          $vncPort = [int]$env:VNC_PORT;
+          $webPort = [int]$env:WEB_PORT;
+          $audioPort = [int]$env:AUDIO_PORT;
+          $server = if ($env:VNC_SERVER_EXE) { $env:VNC_SERVER_EXE } else { 'C:\Program Files\TightVNC\tvnserver.exe' };
+          $ffmpeg = if ($env:FFMPEG_EXE) { $env:FFMPEG_EXE } else { 'C:\ProgramData\chocolatey\bin\ffmpeg.exe' };
+
+          $guard = @(
+            '$ErrorActionPreference = "SilentlyContinue";',
+            ('$py = "' + $py + '";'),
+            ('$server = "' + $server + '";'),
+            ('$vncPort = ' + $vncPort + ';'),
+            ('$webPort = ' + $webPort + ';'),
+            '$log = "D:\Logs\vncguard.log";',
+            'function Note($m) { Add-Content -Path $log -Value ((Get-Date -Format "HH:mm:ss") + " " + $m); };',
+            'Note "guard start";',
+            'while ($true) {',
+            '  if (-not (Get-NetTCPConnection -LocalPort $vncPort -State Listen -ErrorAction SilentlyContinue)) {',
+            '    Start-Process -FilePath $server -ArgumentList "-run" -WindowStyle Hidden -ErrorAction SilentlyContinue;',
+            '    Note "rfb restarted";',
+            '    Start-Sleep -Seconds 5;',
+            '  };',
+            '  if (-not (Get-NetTCPConnection -LocalPort $webPort -State Listen -ErrorAction SilentlyContinue)) {',
+            '    Start-Process -FilePath $py -ArgumentList @("-m", "websockify", "127.0.0.1:$webPort", "127.0.0.1:$vncPort", "--web=D:\novnc") -WindowStyle Hidden -RedirectStandardOutput "D:\Logs\websockify.log" -RedirectStandardError "D:\Logs\websockify.err.log" -ErrorAction SilentlyContinue;',
+            '    Note "websockify restarted";',
+            '    Start-Sleep -Seconds 5;',
+            '  };',
+            '  Start-Sleep -Seconds 10;',
+            '};'
+          );
+          Set-Content -LiteralPath 'D:\Work\vncguard.ps1' -Value $guard -Encoding ASCII;
+
+          $audioPy = @"
+          import re, subprocess
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          FFMPEG = r"$ffmpeg"
+          PORT = $audioPort
+
+          def detect_audio_device():
+              try:
+                  res = subprocess.run(
+                      [FFMPEG, "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                      capture_output=True, text=True, timeout=15
+                  )
+                  text = (res.stdout or "") + "\n" + (res.stderr or "")
+                  names = re.findall(r'"([^"]+)"\s+\(audio\)', text)
+                  for n in names:
+                      if "cable output" in n.lower():
+                          return n
+                  return names[0] if names else "CABLE Output (VB-Audio Virtual Cable)"
+              except Exception:
+                  return "CABLE Output (VB-Audio Virtual Cable)"
+
+          DEVICE = detect_audio_device()
+
+          HTML_PAGE = f"""<!doctype html>
+          <html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>VNC Audio</title>
+          <style>body{{margin:0;background:#111;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;flex-direction:column;gap:12px}}audio{{width:320px}}</style>
+          </head><body>
+          <div>Live Audio — Device: {DEVICE}</div>
+          <audio controls autoplay src="/stream.mp3"></audio>
+          </body></html>""".encode("utf-8")
+
+          class AudioHandler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path.startswith("/health"):
+                      body = f"OK | DEVICE={DEVICE}".encode("utf-8")
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/plain; charset=utf-8")
+                      self.send_header("Access-Control-Allow-Origin", "*")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                      return
+
+                  if self.path.startswith("/stream.mp3"):
+                      self.send_response(200)
+                      self.send_header("Content-Type", "audio/mpeg")
+                      self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                      self.send_header("Access-Control-Allow-Origin", "*")
+                      self.send_header("Connection", "close")
+                      self.end_headers()
+
+                      cmd = [
+                          FFMPEG, "-loglevel", "error",
+                          "-fflags", "nobuffer", "-flags", "low_delay",
+                          "-f", "dshow", "-i", f"audio={DEVICE}",
+                          "-ac", "2", "-ar", "44100",
+                          "-c:a", "libmp3lame", "-b:a", "128k",
+                          "-flush_packets", "1", "-f", "mp3", "pipe:1"
+                      ]
+                      proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                      try:
+                          while True:
+                              chunk = proc.stdout.read(4096)
+                              if not chunk:
+                                  break
+                              self.wfile.write(chunk)
+                              self.wfile.flush()
+                      except Exception:
+                          pass
+                      finally:
+                          proc.kill()
+                      return
+
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html; charset=utf-8")
+                  self.send_header("Content-Length", str(len(HTML_PAGE)))
+                  self.end_headers()
+                  self.wfile.write(HTML_PAGE)
+
+              def log_message(self, format, *args):
+                  pass
+
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("127.0.0.1", PORT), AudioHandler).serve_forever()
+          "@;
+          Set-Content -LiteralPath 'D:\Work\audio_server.py' -Value $audioPy -Encoding UTF8;
+
+          Set-Content -LiteralPath 'D:\Work\tunnel_web.bat' -Encoding ASCII -Value @(
+            '@echo off',
+            ('"' + $env:CF_EXE + '" tunnel --url http://127.0.0.1:' + $webPort + ' --protocol http2 --edge-ip-version 4 --no-autoupdate --loglevel info > "D:\Logs\cf_web.log" 2> "D:\Logs\cf_web.err.log"')
+          );
+          Set-Content -LiteralPath 'D:\Work\tunnel_audio.bat' -Encoding ASCII -Value @(
+            '@echo off',
+            ('"' + $env:CF_EXE + '" tunnel --url http://127.0.0.1:' + $audioPort + ' --protocol http2 --edge-ip-version 4 --no-autoupdate --loglevel info > "D:\Logs\cf_audio.log" 2> "D:\Logs\cf_audio.err.log"')
+          );
+
+      - name: Start scheduled tasks
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $py = if ($env:PY_EXE) { $env:PY_EXE } else { $env:PY_DEFAULT };
+          $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 6) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable;
+          $defs = @(
+            @{ Name = 'VncGuard';    Exe = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; Args = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Work\vncguard.ps1' },
+            @{ Name = 'TunnelWeb';   Exe = 'D:\Work\tunnel_web.bat';   Args = '' },
+            @{ Name = 'AudioServer'; Exe = $py;                        Args = 'D:\Work\audio_server.py' },
+            @{ Name = 'TunnelAudio'; Exe = 'D:\Work\tunnel_audio.bat'; Args = '' }
+          );
+          foreach ($d in $defs) {
+            Unregister-ScheduledTask -TaskName $d.Name -Confirm:$false -ErrorAction SilentlyContinue;
+            $action = if ($d.Args) { New-ScheduledTaskAction -Execute $d.Exe -Argument $d.Args } else { New-ScheduledTaskAction -Execute $d.Exe };
+            $registered = $false;
+            foreach ($logon in @('S4U', 'Interactive')) {
+              try {
+                $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType $logon -RunLevel Highest;
+                Register-ScheduledTask -TaskName $d.Name -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null;
+                $registered = $true;
+                break;
+              } catch {};
+            };
+            if ($registered) { Start-ScheduledTask -TaskName $d.Name; } elseif ($d.Args) { Start-Process -FilePath $d.Exe -ArgumentList $d.Args -WindowStyle Hidden; } else { Start-Process -FilePath $d.Exe -WindowStyle Hidden; };
+          };
+          Start-Sleep -Seconds 8;
+
+      - name: Resolve public endpoints and build desktop.html (noVNC + Audio)
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $webPort = [int]$env:WEB_PORT;
+
+          # Verify websockify is actually listening on WEB_PORT before publishing URLs
+          $wsUp = $false;
+          for ($i = 0; $i -lt 20; $i++) {
+            if (Get-NetTCPConnection -LocalPort $webPort -State Listen -ErrorAction SilentlyContinue) { $wsUp = $true; break; };
+            Start-Sleep -Seconds 2;
+          };
+          Write-Host "WEBSOCKIFY_LISTENING=$wsUp (port $webPort)";
+          if (-not $wsUp) {
+            Write-Host '=== WEBSOCKIFY ERROR LOG ===';
+            Get-Content -LiteralPath 'D:\Logs\websockify.err.log' -Tail 20 -ErrorAction SilentlyContinue;
+            Get-Content -LiteralPath 'D:\Logs\vncguard.log' -Tail 20 -ErrorAction SilentlyContinue;
+          };
+
+          function Get-TunnelUrl {
+            param([string[]]$LogPaths, [int]$Attempts = 90, [switch]$RequireRegistered);
+            $foundUrl = $null;
+            for ($i = 0; $i -lt $Attempts; $i++) {
+              foreach ($p in $LogPaths) {
+                if (Test-Path -LiteralPath $p) {
+                  $content = Get-Content -LiteralPath $p -Raw -ErrorAction SilentlyContinue;
+                  if ($content -match 'https://[a-z0-9-]+\.trycloudflare\.com') {
+                    $foundUrl = $Matches[0];
+                    if (-not $RequireRegistered -or ($content -match 'Registered tunnel connection')) {
+                      return $foundUrl;
+                    };
+                  };
+                };
+              };
+              Start-Sleep -Seconds 2;
+            };
+            return $foundUrl;
+          };
+
+          function Write-DesktopHtml {
+            param([string]$WebHost, [string]$AudioHost, [string]$NoVncUrl);
+            if ($WebHost -and $AudioHost) {
+              $desktopHtml = @"
+          <!doctype html>
+          <html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>Turbo v2 Desktop + Audio</title>
+          <style>
+            html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#000;font-family:sans-serif}
+            iframe{border:0;width:100%;height:100%}
+            #audioBtn{position:fixed;top:10px;left:10px;z-index:9999;background:#16a34a;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:14px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+            #audioBtn.off{background:#dc2626}
+          </style></head><body>
+            <button id="audioBtn" class="off">🔇 تشغيل الصوت</button>
+            <audio id="player" preload="none"></audio>
+            <iframe src="$NoVncUrl"></iframe>
+            <script>
+              const btn = document.getElementById('audioBtn');
+              const player = document.getElementById('player');
+              const src = 'https://$AudioHost/stream.mp3';
+              let playing = false;
+              btn.onclick = () => {
+                if (!playing) {
+                  player.src = src + '?t=' + Date.now();
+                  player.play().then(() => {
+                    playing = true; btn.textContent = '🔊 إيقاف الصوت'; btn.className = '';
+                  }).catch(() => alert('تعذر تشغيل الصوت، أعد المحاولة بعد ثوانٍ'));
+                } else {
+                  player.pause(); player.removeAttribute('src'); player.load();
+                  playing = false; btn.textContent = '🔇 تشغيل الصوت'; btn.className = 'off';
+                }
+              };
+            </script>
+          </body></html>
+          "@;
+              Set-Content -LiteralPath (Join-Path $env:NOVNC_DIR 'desktop.html') -Value $desktopHtml -Encoding UTF8;
+            };
+          };
+
+          $webUrl   = Get-TunnelUrl -LogPaths @('D:\Logs\cf_web.err.log', 'D:\Logs\cf_web.log') -RequireRegistered;
+          $audioUrl = Get-TunnelUrl -LogPaths @('D:\Logs\cf_audio.err.log', 'D:\Logs\cf_audio.log') -Attempts 45 -RequireRegistered;
+
+          $webHost   = if ($webUrl)   { $webUrl -replace '^https?://', '' }   else { '' };
+          $audioHost = if ($audioUrl) { $audioUrl -replace '^https?://', '' } else { '' };
+
+          if ($webHost) {
+            $q = $env:VNC_QUALITY;
+            $c = $env:VNC_COMPRESSION;
+            $novncUrl = "https://$webHost/vnc.html?host=$webHost&port=443&path=websockify&encrypt=1&autoconnect=1&resize=scale&compression=$c&quality=$q";
+            Write-DesktopHtml -WebHost $webHost -AudioHost $audioHost -NoVncUrl $novncUrl;
+
+            $dnsOk = $false;
+            $httpCode = 'Unknown';
+            for ($t = 0; $t -lt 6; $t++) {
+              try {
+                if (Resolve-DnsName -Name $webHost -ErrorAction Stop) { $dnsOk = $true; };
+                $resp = Invoke-WebRequest -Uri "https://$webHost/vnc.html" -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop;
+                $httpCode = [string]$resp.StatusCode;
+                break;
+              } catch {
+                $httpCode = $_.Exception.Message;
+                Start-Sleep -Seconds 3;
+              };
+            };
+            Write-Host "WEB_TUNNEL_DNS_OK=$dnsOk | WEB_TUNNEL_HTTP=$httpCode";
+
+            $cfRegistered = (Select-String -Path 'D:\Logs\cf_web.err.log' -Pattern 'Registered tunnel connection' -Quiet -ErrorAction SilentlyContinue);
+            Write-Host "WEB_TUNNEL_REGISTERED=$cfRegistered";
+            if (-not $cfRegistered -or $httpCode -ne '200') {
+              Write-Host '=== CF WEB ERROR LOG (TAIL 20) ===';
+              Get-Content -LiteralPath 'D:\Logs\cf_web.err.log' -Tail 20 -ErrorAction SilentlyContinue;
+            };
+
+            Write-Host '==================================================';
+            if ($audioHost) {
+              Write-Host ">>> DESKTOP + AUDIO URL: https://$webHost/desktop.html";
+              Write-Host ">>> DIRECT AUDIO URL:    https://$audioHost/";
+            };
+            Write-Host ">>> FAST NO-VNC URL:     $novncUrl";
+            Write-Host '==================================================';
+
+            @(
+              "DESKTOP_AUDIO_URL=https://$webHost/desktop.html",
+              "NOVNC_URL=$novncUrl",
+              "AUDIO_STREAM_URL=https://$audioHost/stream.mp3"
+            ) | Set-Content -LiteralPath 'D:\Logs\desktop_urls.txt' -Encoding ASCII;
+            "ACTIVE_WEB_HOST=$webHost" >> $env:GITHUB_ENV;
+            "ACTIVE_AUDIO_HOST=$audioHost" >> $env:GITHUB_ENV;
+            Add-Content -LiteralPath 'D:\Logs\url_history.log' -Value ("{0} INIT WEB={1} AUDIO={2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $webHost, $audioHost);
+          } else {
+            Write-Host '=== WEB TUNNEL URL NOT FOUND ===';
+            Get-Content -LiteralPath 'D:\Logs\cf_web.err.log' -Tail 40 -ErrorAction SilentlyContinue;
+            Get-Content -LiteralPath 'D:\Logs\cf_web.log' -Tail 40 -ErrorAction SilentlyContinue;
+          };
+
+      - name: Auto-Setup Stage 6 & 7 (Bounded Audio Test + Final Summary Table)
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $audioHealth = 'Unknown';
+          $streamStatus = 'Not Tested';
+          try {
+            $audioHealth = (Invoke-WebRequest -Uri "http://127.0.0.1:$($env:AUDIO_PORT)/health" -UseBasicParsing -TimeoutSec 5).Content.Trim();
+          } catch {
+            $audioHealth = 'Unreachable: ' + $_.Exception.Message;
+          };
+
+          try {
+            $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$($env:AUDIO_PORT)/stream.mp3");
+            $req.Timeout = 5000;
+            $req.ReadWriteTimeout = 5000;
+            $resp = $req.GetResponse();
+            $st = $resp.GetResponseStream();
+            $buf = New-Object byte[] 4096;
+            $read = $st.Read($buf, 0, $buf.Length);
+            $st.Close();
+            $resp.Close();
+            $streamStatus = if ($read -gt 0) { "OK (received $read bytes)" } else { 'Connected (0 bytes yet - idle)' };
+          } catch {
+            $streamStatus = 'Timeout/Pending: ' + $_.Exception.Message;
+          };
+
+          $summary = @"
+          ## ملخص التجهيز التلقائي (بديل OpenCode)
+
+          | البند | الحالة |
+          |---|---|
+          | **التيليمير والخصوصية (Stage 2)** | $($env:STAGE2_STATUS) |
+          | **المتصفحات (Stage 3)** | $($env:STAGE3_STATUS) — جاهزة كأنها مثبّتة للتو (Edge محذوف، Chrome نظيف) |
+          | **المنطقة الزمنية والوقت (Stage 4)** | $($env:STAGE4_STATUS) |
+          | **الصوت (Stage 6)** | $audioHealth / Stream: $streamStatus |
+          | **العناصر المحفوظة عمداً (Stage 7)** | TightVNC, noVNC (D:\novnc), websockify, cloudflared, VB-CABLE, audio_server.py |
+          | **ملاحظة أمنية** | نفق trycloudflare مؤقت بدون كلمة مرور VNC — لا تشارك الرابط مع أي شخص. |
+          "@;
+
+          Set-Content -LiteralPath 'D:\Logs\reproduce_setup_summary.md' -Value $summary -Encoding UTF8;
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding UTF8;
+          };
+          Write-Host $summary;
+
+      - name: Keep interactive session open
+        run: |
+          $ErrorActionPreference = 'Continue';
+          $keep = [int]$env:KEEP_ALIVE;
+          if ($keep -le 0) { $keep = 340; };
+          $deadline = (Get-Date).AddMinutes($keep);
+          $lastWebHost = $env:ACTIVE_WEB_HOST;
+          $lastAudioHost = $env:ACTIVE_AUDIO_HOST;
+
+          function Read-CurrentHost {
+            param([string]$LogPath);
+            if (Test-Path -LiteralPath $LogPath) {
+              $raw = Get-Content -LiteralPath $LogPath -Raw -ErrorAction SilentlyContinue;
+              if ($raw -match 'https://([a-z0-9-]+\.trycloudflare\.com)') { return $Matches[1]; };
+            };
+            return '';
+          };
+
+          while ((Get-Date) -lt $deadline) {
+            Get-ScheduledTask -TaskName 'VncGuard', 'TunnelWeb', 'AudioServer', 'TunnelAudio' -ErrorAction SilentlyContinue | ForEach-Object {
+              if ($_.State -ne 'Running') {
+                Write-Host ("TASK_RESTARTED=" + $_.TaskName + " at " + (Get-Date -Format 'HH:mm:ss'));
+                Start-ScheduledTask -TaskName $_.TaskName;
+              };
+            };
+
+            $curWebHost = Read-CurrentHost -LogPath 'D:\Logs\cf_web.err.log';
+            $curAudioHost = Read-CurrentHost -LogPath 'D:\Logs\cf_audio.err.log';
+            if (($curWebHost -and $curWebHost -ne $lastWebHost) -or ($curAudioHost -and $curAudioHost -ne $lastAudioHost)) {
+              $lastWebHost = if ($curWebHost) { $curWebHost } else { $lastWebHost };
+              $lastAudioHost = if ($curAudioHost) { $curAudioHost } else { $lastAudioHost };
+              $q = $env:VNC_QUALITY;
+              $c = $env:VNC_COMPRESSION;
+              $newNovncUrl = "https://$lastWebHost/vnc.html?host=$lastWebHost&port=443&path=websockify&encrypt=1&autoconnect=1&resize=scale&compression=$c&quality=$q";
+              if ($lastWebHost -and $lastAudioHost) {
+                $desktopHtml = @"
+          <!doctype html>
+          <html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>Turbo v2 Desktop + Audio</title>
+          <style>
+            html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#000;font-family:sans-serif}
+            iframe{border:0;width:100%;height:100%}
+            #audioBtn{position:fixed;top:10px;left:10px;z-index:9999;background:#16a34a;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:14px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+            #audioBtn.off{background:#dc2626}
+          </style></head><body>
+            <button id="audioBtn" class="off">🔇 تشغيل الصوت</button>
+            <audio id="player" preload="none"></audio>
+            <iframe src="$newNovncUrl"></iframe>
+            <script>
+              const btn = document.getElementById('audioBtn');
+              const player = document.getElementById('player');
+              const src = 'https://$lastAudioHost/stream.mp3';
+              let playing = false;
+              btn.onclick = () => {
+                if (!playing) {
+                  player.src = src + '?t=' + Date.now();
+                  player.play().then(() => {
+                    playing = true; btn.textContent = '🔊 إيقاف الصوت'; btn.className = '';
+                  }).catch(() => alert('تعذر تشغيل الصوت، أعد المحاولة بعد ثوانٍ'));
+                } else {
+                  player.pause(); player.removeAttribute('src'); player.load();
+                  playing = false; btn.textContent = '🔇 تشغيل الصوت'; btn.className = 'off';
+                }
+              };
+            </script>
+          </body></html>
+          "@;
+                Set-Content -LiteralPath (Join-Path $env:NOVNC_DIR 'desktop.html') -Value $desktopHtml -Encoding UTF8;
+              };
+              Write-Host "TUNNEL_URL_CHANGED=https://$lastWebHost/desktop.html";
+              Write-Host ">>> UPDATED DESKTOP + AUDIO URL: https://$lastWebHost/desktop.html";
+              Write-Host ">>> UPDATED FAST NO-VNC URL:     $newNovncUrl";
+              Write-Host ">>> UPDATED DIRECT AUDIO URL:    https://$lastAudioHost/";
+              Add-Content -LiteralPath 'D:\Logs\url_history.log' -Value ("{0} CHANGED WEB={1} AUDIO={2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $lastWebHost, $lastAudioHost);
+            };
+
+            Start-Sleep -Seconds 60;
+          };
